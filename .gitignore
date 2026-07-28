@@ -1,0 +1,4 @@
+GOOGLE_SA_JSON_B64.txt
+*.json
+.env
+__pycache__/

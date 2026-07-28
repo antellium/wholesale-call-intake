@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: wholesale-call-intake
+    runtime: python
+    plan: starter          # keeps it warm; free plan sleeps and drops webhooks
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: CALLRAIL_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GOOGLE_SA_JSON_B64
+        sync: false
+      - key: WHOLESALE_DOC_ID
+        sync: false
+      - key: TRACKING_NUMBER
+        value: "7133963788"
+      - key: MIN_DURATION
+        value: "45"
