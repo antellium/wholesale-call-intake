@@ -163,7 +163,8 @@ def append_call(fields: dict, direction: str = "Inbound"):
             {"insertText": {"location": {"index": notes_end}, "text": note}},
             {"updateTextStyle": {
                 "range": {"startIndex": notes_end, "endIndex": notes_end + len(note)},
-                "textStyle": {"bold": False}, "fields": "bold"}}]}).execute()
+                "textStyle": {"bold": False, "fontSize": {"magnitude": 14, "unit": "PT"}},
+                "fields": "bold,fontSize"}}]}).execute()
         return
 
     idx = _insert_index(doc)
@@ -187,9 +188,10 @@ def append_call(fields: dict, direction: str = "Inbound"):
         {"insertText": {"location": {"index": idx}, "text": block}}]}).execute()
     bstart = idx + spencer_offset
     svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
-        # clear inherited bold across the new block, then bold only the header
+        # normalize new block to 14pt non-bold, then bold only the header
         {"updateTextStyle": {"range": {"startIndex": idx, "endIndex": idx + len(block) - 1},
-                             "textStyle": {"bold": False}, "fields": "bold"}},
+                             "textStyle": {"bold": False, "fontSize": {"magnitude": 14, "unit": "PT"}},
+                             "fields": "bold,fontSize"}},
         {"updateTextStyle": {"range": {"startIndex": bstart, "endIndex": bstart + len(SPENCER_HEADER)},
                              "textStyle": {"bold": True}, "fields": "bold"}}]}).execute()
 
