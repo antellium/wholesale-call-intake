@@ -160,7 +160,10 @@ def append_call(fields: dict, direction: str = "Inbound"):
         else:
             note = f" {direction} call {date_str}: {fields.get('notes_motivated','')}"
         svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
-            {"insertText": {"location": {"index": notes_end}, "text": note}}]}).execute()
+            {"insertText": {"location": {"index": notes_end}, "text": note}},
+            {"updateTextStyle": {
+                "range": {"startIndex": notes_end, "endIndex": notes_end + len(note)},
+                "textStyle": {"bold": False}, "fields": "bold"}}]}).execute()
         return
 
     idx = _insert_index(doc)
@@ -183,9 +186,12 @@ def append_call(fields: dict, direction: str = "Inbound"):
     svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
         {"insertText": {"location": {"index": idx}, "text": block}}]}).execute()
     bstart = idx + spencer_offset
-    svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [{
-        "updateTextStyle": {"range": {"startIndex": bstart, "endIndex": bstart + len(SPENCER_HEADER)},
-                            "textStyle": {"bold": True}, "fields": "bold"}}]}).execute()
+    svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
+        # clear inherited bold across the new block, then bold only the header
+        {"updateTextStyle": {"range": {"startIndex": idx, "endIndex": idx + len(block) - 1},
+                             "textStyle": {"bold": False}, "fields": "bold"}},
+        {"updateTextStyle": {"range": {"startIndex": bstart, "endIndex": bstart + len(SPENCER_HEADER)},
+                             "textStyle": {"bold": True}, "fields": "bold"}}]}).execute()
 
 
 # ── Recording -> transcript -> fields ────────────────────────────────────────
