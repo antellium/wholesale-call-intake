@@ -46,7 +46,8 @@ app = FastAPI()
 SCOPES = ["https://www.googleapis.com/auth/documents"]
 SEP = "_" * 76 + "\n"
 SPENCER_HEADER = "After Call Lookup (for Spencer):"
-SPENCER_BLANK = "Property ID:\nTax Value: \nNear:\nARV (Value):\n"
+# Full original 6-field template. Must stay complete — never truncate.
+SPENCER_BLANK = "County: \nProperty ID: \nTax Value: \nNear: \nARV (Value): \nOffer: \n"
 
 
 def _docs_service():
@@ -81,15 +82,51 @@ def _paragraphs(doc):
     return out
 
 
-def _last_content_index(doc) -> int:
-    last = 1
+def _entries(doc):
+    entries, cur = [], []
     for p in _paragraphs(doc):
-        if p["text"].strip():
-            last = p["endIndex"]
+        s = p["text"].strip()
+        if s and set(s) <= {"_"}:
+            if cur:
+                entries.append(cur)
+            cur = []
+        else:
+            cur.append(p)
+    if cur:
+        entries.append(cur)
+    return entries
+
+
+def _is_blank_entry(paras) -> bool:
+    txt = "\n" + "".join(p["text"] for p in paras)
+    return ("\nName: \n" in txt and "\nPhone: \n" in txt
+            and re.search(r"Notes: Motivated\? *\n", txt) is not None
+            and "Missed Call" not in txt)
+
+
+def _insert_index(doc) -> int:
+    """Insert a new entry AFTER the last real entry (before trailing blanks)."""
+    last = 1
+    for e in _entries(doc):
+        if not _is_blank_entry(e):
+            last = e[-1]["endIndex"]
     return last
 
 
-def _find_entry_by_phone(doc, phone):
+def _clean_name(name: str) -> str:
+    if re.match(r"^[A-Z][A-Z .]+ {2,}(?:TX|CA|OK|AR|NM|LA)$", (name or "").strip()):
+        return ""
+    return name or ""
+
+
+def _is_missed(fields: dict) -> bool:
+    n = (fields.get("notes_motivated") or "").strip()
+    return (n == "Missed Call" or "no dialogue" in n or "Call logged" in n
+            or re.search(r"CallRail (?:in|out)bound", n) is not None)
+
+
+def _find_notes_end(doc, phone):
+    """Index just before the newline of the matched entry's 'Notes:' line."""
     target = _norm(phone)
     if not target:
         return None
@@ -97,10 +134,11 @@ def _find_entry_by_phone(doc, phone):
     for i, p in enumerate(paras):
         if p["text"].strip().startswith("Phone:") and target in _norm(p["text"]):
             for j in range(i + 1, min(i + 25, len(paras))):
-                if paras[j]["text"].strip().startswith(SPENCER_HEADER):
-                    return paras[j]["startIndex"]
-                if paras[j]["text"].strip().startswith("____"):
-                    return None
+                s = paras[j]["text"]
+                if s.strip().startswith("Notes:"):
+                    return paras[j]["endIndex"] - 1
+                if s.strip().startswith(("____", SPENCER_HEADER)):
+                    break
     return None
 
 
@@ -108,24 +146,28 @@ def append_call(fields: dict, direction: str = "Inbound"):
     svc = _docs_service()
     doc = svc.documents().get(documentId=DOC_ID).execute()
     phone = fields.get("phone", "")
+    name = _clean_name(fields.get("name", ""))
+    missed = _is_missed(fields)
     date_str = fields.get("date", "")
     if date_str and ("T" in date_str or len(date_str) > 10):
         date_str = _fmt_time(date_str)
 
-    existing = _find_entry_by_phone(doc, phone)
-    if existing is not None:
-        block = (f"--- {date_str} ({direction}) ---\n"
-                 f"Notes: {fields.get('notes_motivated','')}\n"
-                 f"Asking Price ? {fields.get('asking_price','')}\n"
-                 f"Offer: \n")
+    notes_end = _find_notes_end(doc, phone)
+    if notes_end is not None:
+        # Existing contact: fold this call into their Notes (no duplicate fields).
+        if missed:
+            note = f" {direction} call {date_str}, no voicemail left."
+        else:
+            note = f" {direction} call {date_str}: {fields.get('notes_motivated','')}"
         svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
-            {"insertText": {"location": {"index": existing}, "text": block}}]}).execute()
+            {"insertText": {"location": {"index": notes_end}, "text": note}}]}).execute()
         return
 
-    idx = _last_content_index(doc)
+    idx = _insert_index(doc)
+    notes_line = "Missed Call" if missed else f"Motivated? {fields.get('notes_motivated','')}"
     block = SEP
     block += f"Date: {date_str} ({direction})\n"
-    block += f"Name: {fields.get('name','')}\n"
+    block += f"Name: {name}\n"
     block += f"Phone: {phone}\n"
     block += f"Property Address: {fields.get('property_address','')}\n"
     block += f"How many SF: {fields.get('how_many_sf','')}\n"
@@ -134,7 +176,7 @@ def append_call(fields: dict, direction: str = "Inbound"):
     block += f"Why Selling:? {fields.get('why_selling','')}\n"
     block += f"Asking Price ? {fields.get('asking_price','')}\n"
     block += "Offer: \n"
-    block += f"Notes: Motivated? {fields.get('notes_motivated','')}\n"
+    block += f"Notes: {notes_line}\n"
     spencer_offset = len(block)
     block += SPENCER_HEADER + "\n" + SPENCER_BLANK
 
@@ -234,11 +276,10 @@ def process_call(p: dict):
             append_call(fields, direction=direction)
             print(f"  APPENDED: {fields.get('name')} | {fields.get('property_address') or '(no address)'}")
         else:
-            # Log-only: short call / voicemail / no-answer. No transcript.
-            fields["notes_motivated"] = (f"Call logged: {direction.lower()} {dur}s, "
-                                         f"no dialogue (voicemail / no-answer). Not transcribed.")
+            # Log-only: short call / voicemail / no-answer -> "Missed Call".
+            fields["notes_motivated"] = "Missed Call"
             append_call(fields, direction=direction)
-            print(f"  LOGGED (no transcript): {name} {dur}s")
+            print(f"  MISSED CALL logged: {name} {dur}s")
     except Exception as e:
         print(f"  ERROR: {e}")
 
