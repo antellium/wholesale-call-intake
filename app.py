@@ -193,7 +193,12 @@ def append_call(fields: dict, direction: str = "Inbound"):
                              "textStyle": {"bold": False, "fontSize": {"magnitude": 14, "unit": "PT"}},
                              "fields": "bold,fontSize"}},
         {"updateTextStyle": {"range": {"startIndex": bstart, "endIndex": bstart + len(SPENCER_HEADER)},
-                             "textStyle": {"bold": True}, "fields": "bold"}}]}).execute()
+                             "textStyle": {"bold": True}, "fields": "bold"}},
+        # breathing room around the divider so entries read as separate blocks
+        {"updateParagraphStyle": {"range": {"startIndex": idx, "endIndex": idx + len(SEP)},
+                                  "paragraphStyle": {"spaceAbove": {"magnitude": 16, "unit": "PT"},
+                                                     "spaceBelow": {"magnitude": 16, "unit": "PT"}},
+                                  "fields": "spaceAbove,spaceBelow"}}]}).execute()
 
 
 # ── Recording -> transcript -> fields ────────────────────────────────────────
