@@ -1,4 +1,11 @@
 GOOGLE_SA_JSON_B64.txt
-*.json
+*service-account*.json
+credentials.json
 .env
+.env.*
+!.env.example
+.venv/
+.vercel/
 __pycache__/
+.pytest_cache/
+*.pyc
