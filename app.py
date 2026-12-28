@@ -1,24 +1,29 @@
-"""Wholesale call intake — Render web service (replaces the flaky N8N workflow).
+"""Wholesale call intake — Render web service and Vercel Python function.
 
 CallRail fires post_call_webhook (inbound AND outbound) to /callrail on this app.
 Pipeline, all server-side, no laptop, no local binaries:
   1. Download the recording from CallRail (API-token auth)
   2. Transcribe via OpenAI whisper-1 API
-  3. Extract seller fields via Anthropic API (claude-haiku)
+  3. Extract seller fields via OpenAI gpt-4o-mini
   4. Append to the Google Doc (service account from env)
 
 Health: GET /health  ->  {"status":"ok"}
 
-Required env vars (set in Render dashboard):
+Required env vars (Render dashboard or Vercel project settings):
   CALLRAIL_API_KEY      - to download recordings
-  OPENAI_API_KEY        - whisper-1 transcription
-  ANTHROPIC_API_KEY     - field extraction
+  OPENAI_API_KEY        - whisper-1 transcription and gpt-4o-mini extraction
   GOOGLE_SA_JSON_B64    - base64 of the Google service-account.json
   WHOLESALE_DOC_ID      - target Google Doc id
 Optional:
   TRACKING_NUMBER       - default 7133963788 (Tony JV Leads); only this line is processed
-  MIN_DURATION          - default 45 (seconds); shorter calls are logged, not written
+  MIN_DURATION          - default 45 (seconds); shorter calls are logged, not transcribed
+  MIN_LOG               - default 5 (seconds); shorter no-recording misfires are ignored
+  EXTRACT_MODEL         - default gpt-4o-mini
+  PROCESS_INLINE        - set to 1/true to await process_call before returning HTTP 200.
+                          Vercel sets VERCEL=1, which enables inline processing automatically
+                          so serverless freeze cannot drop BackgroundTasks work.
 """
+import asyncio
 import base64
 import json
 import os
@@ -31,15 +36,54 @@ import requests
 from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import JSONResponse
 
-CALLRAIL_KEY = os.environ["CALLRAIL_API_KEY"]
-OPENAI_KEY = os.environ["OPENAI_API_KEY"]
-DOC_ID = os.environ["WHOLESALE_DOC_ID"]
-TRACKING = re.sub(r"\D", "", os.environ.get("TRACKING_NUMBER", "7133963788"))[-10:]
-MIN_DURATION = int(os.environ.get("MIN_DURATION", "45"))  # transcribe at/above this
-MIN_LOG = int(os.environ.get("MIN_LOG", "5"))             # log-only below this (no transcript)
-EXTRACT_MODEL = os.environ.get("EXTRACT_MODEL", "gpt-4o-mini")
-
 app = FastAPI()
+
+
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required env var: {name}")
+    return value
+
+
+def callrail_key() -> str:
+    return _required_env("CALLRAIL_API_KEY")
+
+
+def openai_key() -> str:
+    return _required_env("OPENAI_API_KEY")
+
+
+def doc_id() -> str:
+    return _required_env("WHOLESALE_DOC_ID")
+
+
+def tracking_number() -> str:
+    return re.sub(r"\D", "", os.environ.get("TRACKING_NUMBER", "7133963788"))[-10:]
+
+
+def min_duration() -> int:
+    return int(os.environ.get("MIN_DURATION", "45"))  # transcribe at/above this
+
+
+def min_log() -> int:
+    return int(os.environ.get("MIN_LOG", "5"))  # ignore shorter no-recording misfires
+
+
+def extract_model() -> str:
+    return os.environ.get("EXTRACT_MODEL", "gpt-4o-mini")
+
+
+def process_inline() -> bool:
+    """True when the webhook must finish process_call before returning.
+
+    Local/Render keep FastAPI BackgroundTasks (return 200 immediately).
+    Vercel sets VERCEL=1; PROCESS_INLINE can also force inline mode.
+    """
+    if os.environ.get("VERCEL", "").strip():
+        return True
+    flag = os.environ.get("PROCESS_INLINE", "").strip().lower()
+    return flag in {"1", "true", "yes", "on"}
 
 
 # ── Google Doc (service account from base64 env) ─────────────────────────────
@@ -53,7 +97,7 @@ SPENCER_BLANK = "County: \nProperty ID: \nTax Value: \nNear: \nARV (Value): \nOf
 def _docs_service():
     from google.oauth2 import service_account
     from googleapiclient.discovery import build
-    info = json.loads(base64.b64decode(os.environ["GOOGLE_SA_JSON_B64"]))
+    info = json.loads(base64.b64decode(_required_env("GOOGLE_SA_JSON_B64")))
     creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
     return build("docs", "v1", credentials=creds, cache_discovery=False)
 
@@ -144,7 +188,8 @@ def _find_notes_end(doc, phone):
 
 def append_call(fields: dict, direction: str = "Inbound"):
     svc = _docs_service()
-    doc = svc.documents().get(documentId=DOC_ID).execute()
+    target_doc = doc_id()
+    doc = svc.documents().get(documentId=target_doc).execute()
     phone = fields.get("phone", "")
     name = _clean_name(fields.get("name", ""))
     missed = _is_missed(fields)
@@ -159,7 +204,7 @@ def append_call(fields: dict, direction: str = "Inbound"):
             note = f" {direction} call {date_str}, no voicemail left."
         else:
             note = f" {direction} call {date_str}: {fields.get('notes_motivated','')}"
-        svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
+        svc.documents().batchUpdate(documentId=target_doc, body={"requests": [
             {"insertText": {"location": {"index": notes_end}, "text": note}},
             {"updateTextStyle": {
                 "range": {"startIndex": notes_end, "endIndex": notes_end + len(note)},
@@ -184,10 +229,10 @@ def append_call(fields: dict, direction: str = "Inbound"):
     spencer_offset = len(block)
     block += SPENCER_HEADER + "\n" + SPENCER_BLANK
 
-    svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
+    svc.documents().batchUpdate(documentId=target_doc, body={"requests": [
         {"insertText": {"location": {"index": idx}, "text": block}}]}).execute()
     bstart = idx + spencer_offset
-    svc.documents().batchUpdate(documentId=DOC_ID, body={"requests": [
+    svc.documents().batchUpdate(documentId=target_doc, body={"requests": [
         # normalize new block to 14pt non-bold, then bold only the header
         {"updateTextStyle": {"range": {"startIndex": idx, "endIndex": idx + len(block) - 1},
                              "textStyle": {"bold": False, "fontSize": {"magnitude": 14, "unit": "PT"}},
@@ -203,7 +248,7 @@ def append_call(fields: dict, direction: str = "Inbound"):
 
 # ── Recording -> transcript -> fields ────────────────────────────────────────
 def download_recording(rec_url: str, dest: Path) -> bool:
-    h = {"Authorization": f"Token token={CALLRAIL_KEY}"}
+    h = {"Authorization": f"Token token={callrail_key()}"}
     r = requests.get(rec_url, headers=h, timeout=90, allow_redirects=True)
     r.raise_for_status()
     if "json" in r.headers.get("Content-Type", ""):
@@ -218,7 +263,7 @@ def download_recording(rec_url: str, dest: Path) -> bool:
 
 def transcribe(audio: Path) -> str:
     from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_KEY)
+    client = OpenAI(api_key=openai_key())
     with audio.open("rb") as f:
         resp = client.audio.transcriptions.create(model="whisper-1", file=f,
                                                    language="en", response_format="text")
@@ -240,10 +285,10 @@ Transcript:
 
 def extract_fields(transcript: str, fallback: dict) -> dict:
     from openai import OpenAI
-    client = OpenAI(api_key=OPENAI_KEY)
+    client = OpenAI(api_key=openai_key())
     try:
         resp = client.chat.completions.create(
-            model=EXTRACT_MODEL, temperature=0,
+            model=extract_model(), temperature=0,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": EXTRACT_PROMPT.format(transcript=transcript[:40000])}])
         data = json.loads(resp.choices[0].message.content)
@@ -258,8 +303,9 @@ def extract_fields(transcript: str, fallback: dict) -> dict:
 
 def process_call(p: dict):
     track = _norm(p.get("tracking_phone_number", ""))
-    if track != TRACKING:
-        print(f"  skip: line {track} != {TRACKING}")
+    tracking = tracking_number()
+    if track != tracking:
+        print(f"  skip: line {track} != {tracking}")
         return
     dur = int(p.get("duration") or 0)
     rec = p.get("recording") or p.get("recording_url", "")
@@ -269,7 +315,7 @@ def process_call(p: dict):
     direction = "Outbound" if (p.get("direction") == "outbound") else "Inbound"
 
     # Nothing to log for pure misfires (no recording and barely any duration).
-    if not rec and dur < MIN_LOG:
+    if not rec and dur < min_log():
         print(f"  skip: {name} {dur}s no recording (misfire)")
         return
 
@@ -279,7 +325,7 @@ def process_call(p: dict):
                 "notes_motivated": f"CallRail {direction.lower()} {dur}s"}
     fields = fallback
     try:
-        if rec and dur >= MIN_DURATION:
+        if rec and dur >= min_duration():
             with tempfile.TemporaryDirectory() as tmp:
                 audio = Path(tmp) / "call.mp3"
                 if download_recording(rec, audio):
@@ -297,13 +343,34 @@ def process_call(p: dict):
         print(f"  ERROR: {e}")
 
 
-@app.post("/callrail")
-async def callrail_webhook(request: Request, background_tasks: BackgroundTasks):
+async def _read_callrail_payload(request: Request) -> dict:
+    """CallRail posts JSON; form-encoded bodies are accepted as a fallback.
+
+    There is currently no HMAC signature check — payloads are parsed, then
+    process_call applies tracking-line and duration filters.
+    """
     try:
         payload = await request.json()
+        if isinstance(payload, dict):
+            return payload
+        return {"payload": payload}
     except Exception:
-        payload = dict(await request.form())
-    background_tasks.add_task(process_call, dict(payload))
+        form = await request.form()
+        return {key: form.get(key) for key in form.keys()}
+
+
+@app.post("/callrail")
+async def callrail_webhook(request: Request, background_tasks: BackgroundTasks):
+    payload = await _read_callrail_payload(request)
+    if process_inline():
+        # Serverless runtimes can freeze after the response is sent, which
+        # would drop BackgroundTasks. Finish the pipeline before returning.
+        try:
+            await asyncio.to_thread(process_call, payload)
+        except Exception as e:
+            print(f"  ERROR: {e}")
+        return JSONResponse({"status": "ok"})
+    background_tasks.add_task(process_call, payload)
     return JSONResponse({"status": "ok"})
 
 
